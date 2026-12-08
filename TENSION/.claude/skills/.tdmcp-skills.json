@@ -1,0 +1,29 @@
+{
+  "version": "1.4.4",
+  "source": "release 1.4.4",
+  "skills": [
+    "td-build-planning",
+    "td-chop-family",
+    "td-colab",
+    "td-comp-architecture",
+    "td-dat-family",
+    "td-general",
+    "td-geometry-instancing",
+    "td-glsl-shaders",
+    "td-lister-ui",
+    "td-mat-family",
+    "td-network-cleanup",
+    "td-node-layout",
+    "td-performance-check",
+    "td-pop-family",
+    "td-python-extension",
+    "td-review-network",
+    "td-sop-family",
+    "td-top-family",
+    "td-working-mode"
+  ],
+  "archive": {
+    "url": "https://github.com/TouchDesigner/TDMCPSkills/archive/refs/tags/1.4.4.zip",
+    "sha256": "07961f72c6180b481e5b0e147929a7d271fc30c64bb192e4b27997b3b2f2ae21"
+  }
+}

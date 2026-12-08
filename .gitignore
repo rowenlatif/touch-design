@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# TouchDesigner
+TENSION/Backup/
+*.toe.dir/
+*.tox.dir/
+CrashAutoSave*.toe
+
+# MediaPipe plugin (178 MB, over GitHub's 100 MB limit) — fetch with TENSION/setup_mediapipe.sh
+TENSION/mediapipe/MediaPipe.tox
+
+# Local Claude Code settings
+.claude/settings.local.json
+TENSION/.claude/settings.local.json
