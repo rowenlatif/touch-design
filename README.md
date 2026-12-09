@@ -1,8 +1,10 @@
-# TENSION — Interactive Gesture Experiment
+# Untitled Touch Design Project 1
 
 Real-time TouchDesigner piece: the polygon between both hands' thumbs and index fingers
-(webcam + MediaPipe) becomes a distortion field — Bayer dithering, directional pixel displacement,
-velocity scanlines and inversion, contained inside crisp hairline geometry. Strictly black and white.
+(webcam + MediaPipe) becomes a grainy, Bayer-dithered multicolour heatmap over the full-colour camera
+image, cycling over time and contained inside crisp hairline geometry. Every hand joint is tracked and
+drawn as dots and bone lines. Twist or flip a hand so the shape folds over itself and the
+folded lobe turns into a dark dithered negative.
 
 ## Setup
 
@@ -12,15 +14,14 @@ velocity scanlines and inversion, contained inside crisp hairline geometry. Stri
 
 ## Use
 
-- All controls live on `/project1/controls`: canvas source (typography / image / webcam), simulated
-  tracking, mirror, intensity, dither scale, displacement, scanlines, smoothing, line thickness,
-  anchor size, sensitivity, release time, open/close fullscreen output.
+- All controls live on `/project1/controls`: mirror, annotations, intensity, dither scale, smoothing,
+  line thickness, anchor size, sensitivity, release time, open/close fullscreen output.
 - Browser preview: http://127.0.0.1:9980 (served from TouchDesigner, localhost only).
-  Keys: `1` `2` `3` source · `S` simulate · `A` annotations · `F` fullscreen.
+- Web version: https://touch-design.vercel.app (`index.html`, MediaPipe hand tracking + WebGL in the browser).
 
 ## Network sections
 
-00 Canvas · 01 Hand tracking · 02 Gesture processing · 03 Dynamic geometry & masking ·
+00 Canvas (webcam) · 01 Hand tracking · 02 Gesture processing · 03 Dynamic geometry & masking ·
 04 Visual effects (`glsl_tension`) · 05 Final composition.
 
 Runs at 1280×720 (TouchDesigner Non-Commercial resolution cap).
