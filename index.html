@@ -13,10 +13,34 @@
   #stage { position: relative; width: min(100vw, calc(100vh * 16 / 9)); aspect-ratio: 16 / 9; }
   #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   #anno { mix-blend-mode: difference; pointer-events: none; }
-  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-         color: #fff; font: 12px/1.6 "IBM Plex Mono", Menlo, monospace; letter-spacing: .04em;
-         text-align: center; padding: 24px; pointer-events: none; }
-  #msg.off { display: none; }
+  /* ---------- boot screen: round CRT phosphor dial ---------- */
+  #boot { position: fixed; inset: 0; z-index: 10; background: #050505; color: #f2efe4;
+          display: flex; align-items: center; justify-content: center; flex-direction: column;
+          font-family: "IBM Plex Mono", Menlo, monospace; overflow: hidden;
+          transition: opacity .7s ease, filter .7s ease, transform .7s ease; }
+  #boot::before { content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 2;
+          background: repeating-linear-gradient(to bottom, rgba(0,0,0,0) 0, rgba(0,0,0,0) 2px, rgba(0,0,0,.28) 3px);
+          mix-blend-mode: multiply; }
+  #boot::after { content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 3;
+          background: radial-gradient(ellipse at center, rgba(0,0,0,0) 45%, rgba(0,0,0,.75) 100%); }
+  #boot.flicker { animation: flicker 3.2s infinite steps(1); }
+  @keyframes flicker { 0%,100% { opacity: 1 } 47% { opacity: .94 } 48% { opacity: 1 } 73% { opacity: .97 } }
+  #boot.out { opacity: 0; filter: brightness(2.4) blur(2px); transform: scale(1.06); pointer-events: none; }
+  #dial { position: relative; width: min(64vmin, 440px); aspect-ratio: 1; }
+  #dial canvas { position: absolute; inset: 0; width: 100%; height: 100%;
+          filter: drop-shadow(0 0 6px rgba(242,239,228,.45)); }
+  #core { position: absolute; inset: 0; display: flex; flex-direction: column;
+          align-items: center; justify-content: center; text-shadow: 0 0 8px rgba(242,239,228,.6); }
+  #title { font-size: min(7.4vmin, 44px); letter-spacing: .14em; text-transform: lowercase; }
+  #title .cur { display: inline-block; width: .55em; height: .95em; margin-left: .08em; vertical-align: -.1em;
+          background: currentColor; animation: blink 1s infinite steps(1); }
+  @keyframes blink { 50% { opacity: 0 } }
+  #sub { margin-top: .9em; font-size: min(2vmin, 11px); letter-spacing: .32em; opacity: .7; text-transform: uppercase; }
+  #pct { margin-top: 1.6em; font-size: min(2.6vmin, 14px); letter-spacing: .2em; }
+  #log { margin-top: min(5vmin, 34px); width: min(64vmin, 440px); min-height: 6.4em;
+         font-size: min(1.9vmin, 11px); line-height: 1.6; letter-spacing: .08em; opacity: .78;
+         text-transform: uppercase; text-shadow: 0 0 6px rgba(242,239,228,.5); white-space: pre; }
+  #log .err { color: #ff6a3d; }
 </style>
 </head>
 <body>
@@ -24,7 +48,104 @@
   <canvas id="gl" width="1280" height="720"></canvas>
   <canvas id="anno" width="1280" height="720"></canvas>
 </div>
-<div id="msg">STARTING CAMERA…</div>
+<div id="boot" class="flicker">
+  <div id="dial">
+    <canvas id="ring" width="880" height="880"></canvas>
+    <div id="core">
+      <div id="title">untitled<span class="cur"></span></div>
+      <div id="sub">touch design project 1</div>
+      <div id="pct">000%</div>
+    </div>
+  </div>
+  <div id="log"></div>
+</div>
+<script>
+// Boot screen: runs before the main module so it shows instantly.
+(() => {
+  const cv = document.getElementById('ring'), c = cv.getContext('2d');
+  const pctEl = document.getElementById('pct'), logEl = document.getElementById('log'), boot = document.getElementById('boot');
+  const S = cv.width, C = S / 2, INK = '242,239,228', HOT = '255,120,40';
+  let shown = 0, target = 0, cap = 0, done = false, failed = false, t0 = performance.now();
+  const lines = [];
+  function render() {
+    logEl.innerHTML = lines.slice(-4).map(l => l.err ? `<span class="err">${l.txt}</span>` : l.txt).join('\n');
+  }
+  function type(txt, err) {
+    const l = { txt: '', err }; lines.push(l);
+    let i = 0; const full = '> ' + txt;
+    const step = () => { l.txt = full.slice(0, ++i); render(); if (i < full.length) setTimeout(step, 14); };
+    step();
+    return l;
+  }
+  window.BOOT = {
+    stage(txt, to, max) { type(txt); target = Math.max(target, to); cap = max ?? to; },
+    ok(txt) { const l = lines[lines.length - 1]; if (l) { l.txt += '  ' + (txt || 'OK'); render(); } },
+    fail(txt) { failed = true; type(txt, true); },
+    done() {
+      target = cap = 100; type('READY');
+      const wait = Math.max(0, 1800 - (performance.now() - t0));
+      setTimeout(() => { done = true; boot.classList.remove('flicker'); boot.classList.add('out');
+        setTimeout(() => boot.remove(), 800); }, wait + 450);
+    },
+  };
+  function frame(now) {
+    if (!boot.isConnected) return;
+    const t = (now - t0) / 1000;
+    if (!failed && target < cap) target = Math.min(cap, target + 0.05);   // slow creep during opaque steps
+    shown += (target - shown) * 0.08;
+    pctEl.textContent = String(Math.floor(shown + 0.001)).padStart(3, '0') + '%';
+    c.clearRect(0, 0, S, S);
+    c.lineCap = 'butt';
+    // outer tick ring = progress
+    const N = 96, R0 = S * 0.455, R1 = S * 0.49, lit = shown / 100 * N;
+    for (let i = 0; i < N; i++) {
+      const a = -Math.PI / 2 + i / N * Math.PI * 2;
+      const on = i < lit, head = Math.floor(lit) === i && shown < 99.5;
+      const major = i % 8 === 0;
+      c.strokeStyle = head ? `rgba(${HOT},${0.6 + 0.4 * Math.sin(t * 12)})` : `rgba(${INK},${on ? 0.95 : 0.13})`;
+      c.lineWidth = major ? 5 : 3;
+      const r0 = major ? R0 - 10 : R0;
+      c.beginPath(); c.moveTo(C + Math.cos(a) * r0, C + Math.sin(a) * r0); c.lineTo(C + Math.cos(a) * R1, C + Math.sin(a) * R1); c.stroke();
+    }
+    // thin guide circles
+    c.lineWidth = 1.5;
+    for (const [r, al] of [[0.42, 0.35], [0.30, 0.18]]) { c.strokeStyle = `rgba(${INK},${al})`; c.beginPath(); c.arc(C, C, S * r, 0, Math.PI * 2); c.stroke(); }
+    // dotted ring, counter-rotating
+    const DR = S * 0.385, ND = 60;
+    for (let i = 0; i < ND; i++) {
+      const a = i / ND * Math.PI * 2 - t * 0.35;
+      c.fillStyle = `rgba(${INK},${i % 5 === 0 ? 0.9 : 0.35})`;
+      const r = i % 5 === 0 ? 3.2 : 1.8;
+      c.fillRect(C + Math.cos(a) * DR - r / 2, C + Math.sin(a) * DR - r / 2, r, r);
+    }
+    // radar sweep with phosphor trail
+    const sw = t * 1.6;
+    for (let k = 0; k < 28; k++) {
+      const a = sw - k * 0.035;
+      c.strokeStyle = `rgba(${INK},${0.5 * (1 - k / 28) ** 2})`;
+      c.lineWidth = 2;
+      c.beginPath(); c.arc(C, C, S * 0.345, a, a + 0.035); c.stroke();
+    }
+    // segmented inner arc, rotating
+    c.lineWidth = 7;
+    for (let i = 0; i < 3; i++) {
+      const a = t * -0.9 + i * Math.PI * 2 / 3;
+      c.strokeStyle = `rgba(${INK},0.75)`;
+      c.beginPath(); c.arc(C, C, S * 0.315, a, a + 0.5); c.stroke();
+    }
+    // crosshair ticks
+    c.strokeStyle = `rgba(${INK},0.5)`; c.lineWidth = 2;
+    for (let q = 0; q < 4; q++) {
+      const a = q * Math.PI / 2;
+      c.beginPath(); c.moveTo(C + Math.cos(a) * S * 0.405, C + Math.sin(a) * S * 0.405);
+      c.lineTo(C + Math.cos(a) * S * 0.43, C + Math.sin(a) * S * 0.43); c.stroke();
+    }
+    requestAnimationFrame(frame);
+  }
+  type('UNTITLED SYS v1.0 — BOOT');
+  requestAnimationFrame(frame);
+})();
+</script>
 <video id="cam" playsinline muted autoplay style="display:none"></video>
 
 <script id="fs" type="x-shader/x-fragment">#version 300 es
@@ -194,13 +315,12 @@ import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@m
 const W = 1280, H = 720, ASPECT = W / H;
 const CFG = { intensity: 1, ditherscale: 3, smoothing: 0.08, linethickness: 1, anchorsize: 7,
               sensitivity: 1, attack: 0.25, release: 0.8 };
-const msg = document.getElementById('msg');
 const video = document.getElementById('cam');
 
 // ---------- WebGL ----------
 const cv = document.getElementById('gl');
 const gl = cv.getContext('webgl2', { antialias: false, preserveDrawingBuffer: false });
-if (!gl) { msg.textContent = 'WEBGL2 IS NOT AVAILABLE IN THIS BROWSER'; throw new Error('no webgl2'); }
+if (!gl) { BOOT.fail('WEBGL2 NOT AVAILABLE IN THIS BROWSER'); throw new Error('no webgl2'); }
 function sh(type, src) {
   const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
   if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
@@ -374,6 +494,7 @@ function frame(now) {
 }
 
 async function start() {
+  BOOT.stage('OPENING CAMERA', 8, 28);
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
@@ -382,13 +503,14 @@ async function start() {
     const va = video.videoWidth / video.videoHeight;
     crop = va > ASPECT ? [ASPECT / va, 1] : [1, va / ASPECT];   // cover-fit into 16:9
   } catch (e) {
-    msg.textContent = 'CAMERA ACCESS IS NEEDED — ALLOW IT AND RELOAD';
+    BOOT.fail('CAMERA BLOCKED — ALLOW ACCESS AND RELOAD');
     return;
   }
-  msg.textContent = 'LOADING HAND TRACKING…';
+  BOOT.ok(); BOOT.stage('LOADING TRACKING ENGINE', 32, 55);
   requestAnimationFrame(frame);
   try {
     const fileset = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    BOOT.ok(); BOOT.stage('LOADING HAND MODEL', 60, 94);
     const opts = (delegate) => ({
       baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
       runningMode: 'VIDEO', numHands: 2,
@@ -396,9 +518,9 @@ async function start() {
     });
     try { landmarker = await HandLandmarker.createFromOptions(fileset, opts('GPU')); }
     catch { landmarker = await HandLandmarker.createFromOptions(fileset, opts('CPU')); }
-    msg.classList.add('off');
+    BOOT.ok(); BOOT.stage('CALIBRATING DITHER FIELD', 97, 99); BOOT.ok(); BOOT.done();
   } catch (e) {
-    msg.textContent = 'HAND TRACKING FAILED TO LOAD';
+    BOOT.fail('HAND TRACKING FAILED TO LOAD — RELOAD');
   }
 }
 start();
