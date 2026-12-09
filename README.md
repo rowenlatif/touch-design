@@ -8,8 +8,8 @@ folded lobe turns into a dark dithered negative.
 
 ## Setup
 
-1. `sh TENSION/setup_mediapipe.sh` — downloads `MediaPipe.tox` (178 MB, not stored in git).
-2. Open `TENSION/TENSION.toe` in TouchDesigner 2025.
+1. `sh untitled-project-1/setup_mediapipe.sh` — downloads `MediaPipe.tox` (178 MB, not stored in git).
+2. Open `untitled-project-1/untitled-project-1.toe` in TouchDesigner 2025.
 3. Allow camera access when asked.
 
 ## Use

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Downloads MediaPipe.tox (torinmb/mediapipe-touchdesigner v0.6.1), which is too large for GitHub.
-# TENSION.toe loads it as an external tox from TENSION/mediapipe/MediaPipe.tox.
+# untitled-project-1.toe loads it as an external tox from mediapipe/MediaPipe.tox.
 set -e
 cd "$(dirname "$0")"
 VERSION=v0.6.1
