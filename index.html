@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Untitled Touch Design Project 1</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #stage { position: relative; width: min(100vw, calc(100vh * 16 / 9)); aspect-ratio: 16 / 9; }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #anno { mix-blend-mode: difference; pointer-events: none; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+         color: #fff; font: 12px/1.6 "IBM Plex Mono", Menlo, monospace; letter-spacing: .04em;
+         text-align: center; padding: 24px; pointer-events: none; }
+  #msg.off { display: none; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="gl" width="1280" height="720"></canvas>
+  <canvas id="anno" width="1280" height="720"></canvas>
+</div>
+<div id="msg">STARTING CAMERA…</div>
+<video id="cam" playsinline muted autoplay style="display:none"></video>
+
+<script id="fs" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp int;
+
+uniform sampler2D uVid;
+uniform vec2 uRes;
+uniform vec2 uCrop;   // video crop scale (cover fit)
+uniform vec4 uPa;     // angle-sorted p0.xy p1.xy (anchor rings)
+uniform vec4 uPb;     // p2.xy p3.xy
+uniform vec4 uRa;     // hand-ordered lt.xy li.xy
+uniform vec4 uRb;     // ri.xy rt.xy
+uniform vec4 uFx;     // amount, dither cell px, pinch 0-1, time
+uniform vec4 uVis;    // anchor visibility p0..p3
+uniform vec2 uDraw;   // line thickness px, anchor radius px
+uniform vec3 uJ[42];  // joints: x, y (UV), vis
+
+out vec4 fragColor;
+
+vec3 cam(vec2 uv) {
+  uv = (uv - 0.5) * uCrop + 0.5;
+  uv.x = 1.0 - uv.x;                 // mirrored (selfie) view
+  return texture(uVid, uv).rgb;
+}
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+float bayer8(vec2 p) {
+  ivec2 i = ivec2(mod(floor(p), 8.0));
+  int x = i.x, y = i.y, xy = x ^ y;
+  int v = ((xy & 1) << 5) | ((x & 1) << 4) | ((xy & 2) << 2) | ((x & 2) << 1) | ((xy & 4) >> 1) | ((x & 4) >> 2);
+  return (float(v) + 0.5) / 64.0;
+}
+float segDist(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+vec3 heat(float x) {
+  x = clamp(x, 0.0, 1.0);
+  vec3 c0 = vec3(0.00, 0.00, 0.00), c1 = vec3(0.16, 0.02, 0.45), c2 = vec3(0.75, 0.05, 0.62);
+  vec3 c3 = vec3(1.00, 0.12, 0.10), c4 = vec3(1.00, 0.55, 0.00), c5 = vec3(1.00, 0.95, 0.20);
+  vec3 c6 = vec3(1.0);
+  float s = x * 6.0;
+  if (s < 1.0) return mix(c0, c1, s);
+  if (s < 2.0) return mix(c1, c2, s - 1.0);
+  if (s < 3.0) return mix(c2, c3, s - 2.0);
+  if (s < 4.0) return mix(c3, c4, s - 3.0);
+  if (s < 5.0) return mix(c4, c5, s - 4.0);
+  return mix(c5, c6, s - 5.0);
+}
+vec3 hueRotate(vec3 c, float a) {
+  const vec3 k = vec3(0.57735);
+  float ca = cos(a);
+  return c * ca + cross(k, c) * sin(a) + k * dot(k, c) * (1.0 - ca);
+}
+vec3 ditherQ(vec3 c, float th, float levels) {
+  return floor(clamp(c, 0.0, 1.0) * (levels - 1.0) + th) / (levels - 1.0);
+}
+
+void main() {
+  vec2 res = uRes;
+  vec2 px = gl_FragCoord.xy;
+  vec3 orig = cam(px / res);
+
+  vec2 P[4];
+  P[0] = uPa.xy * res; P[1] = uPa.zw * res; P[2] = uPb.xy * res; P[3] = uPb.zw * res;
+  vec2 R[4];
+  R[0] = uRa.xy * res; R[1] = uRa.zw * res; R[2] = uRb.xy * res; R[3] = uRb.zw * res;
+
+  // field = hand-ordered quad; twisted it becomes an hourglass
+  float wind = 0.0, sArea = 0.0, dE = 1e9;
+  for (int i = 0; i < 4; i++) {
+    vec2 a = R[i], b = R[(i + 1) % 4];
+    sArea += a.x * b.y - b.x * a.y;
+    float cr = (b.x - a.x) * (px.y - a.y) - (px.x - a.x) * (b.y - a.y);
+    if (a.y <= px.y) { if (b.y > px.y && cr > 0.0) wind += 1.0; }
+    else             { if (b.y <= px.y && cr < 0.0) wind -= 1.0; }
+    dE = min(dE, segDist(px, a, b));
+  }
+  float orient = sArea >= 0.0 ? 1.0 : -1.0;
+  float flipped = (wind != 0.0 && sign(wind) != orient) ? 1.0 : 0.0;
+  float aa = clamp((wind != 0.0 ? dE : -dE) + 0.5, 0.0, 1.0);
+  float mask = aa * (1.0 - flipped);
+  float negMask = aa * flipped;
+
+  float amount = uFx.x;
+  float t = uFx.w;
+  vec3 col = orig;
+
+  if ((mask > 0.0 || negMask > 0.0) && amount > 0.001) {
+    float env = smoothstep(0.0, 90.0, dE);
+    float cell = max(1.0, floor(uFx.y * mix(2.2, 0.75, uFx.z) + 0.5));
+    vec2 sp = (floor(px / cell) + 0.5) * cell;
+    vec3 s = vec3(0.0);
+    s += cam((sp + vec2(-0.25, -0.25) * cell) / res);
+    s += cam((sp + vec2( 0.25, -0.25) * cell) / res);
+    s += cam((sp + vec2(-0.25,  0.25) * cell) / res);
+    s += cam((sp + vec2( 0.25,  0.25) * cell) / res);
+    s *= 0.25;
+    float g = luma(s);
+
+    float frame = floor(t * 30.0);
+    float grain = (hash21(floor(px / cell) + frame * 17.0) - 0.5) * 0.22 + (hash21(px + frame * 3.1) - 0.5) * 0.14;
+    float th = bayer8(px / cell);
+
+    float hv = fract((g * 1.15 - 0.05 + grain * 0.6) * 0.85 + t * 0.06);
+    vec3 hcol = hueRotate(heat(hv), t * 0.7);
+    hcol = hcol * mix(0.85, 1.0, env) + grain * 0.18;
+    col = mix(col, ditherQ(hcol, th, 4.0), mask * amount);
+
+    vec3 inv = 1.0 - s;
+    inv = inv * inv * (0.42 + 0.18 * env);
+    inv = mix(vec3(luma(inv)), inv, 0.6) + grain * 0.22 - 0.06;
+    col = mix(col, ditherQ(inv, th, 3.0), negMask * amount);
+  }
+
+  // hand skeleton
+  {
+    const int BA[21] = int[21](0,1,2,3, 0,5,6,7, 5,9,10,11, 9,13,14,15, 13,0,17,18,19);
+    const int BB[21] = int[21](1,2,3,4, 5,6,7,8, 9,10,11,12, 13,14,15,16, 17,17,18,19,20);
+    float bone = 0.0, jdot = 0.0, halo = 0.0;
+    float lwb = max(1.0, uDraw.x);
+    for (int h = 0; h < 2; h++) {
+      float hvis = uJ[h * 21].z;
+      if (hvis < 0.01) continue;
+      for (int i = 0; i < 21; i++) {
+        vec2 a = uJ[h * 21 + BA[i]].xy * res, b = uJ[h * 21 + BB[i]].xy * res;
+        bone = max(bone, clamp(lwb * 0.5 + 0.5 - segDist(px, a, b), 0.0, 1.0) * hvis);
+      }
+      for (int i = 0; i < 21; i++) {
+        float rr = (i == 4 || i == 8 || i == 12 || i == 16 || i == 20) ? 3.5 : 2.5;
+        float d = length(px - uJ[h * 21 + i].xy * res);
+        jdot = max(jdot, clamp(rr + 0.5 - d, 0.0, 1.0) * hvis);
+        halo = max(halo, clamp(rr + 1.5 - d, 0.0, 1.0) * hvis);
+      }
+    }
+    col = mix(col, vec3(1.0), bone * 0.85);
+    col = mix(col, vec3(0.0), halo);
+    col = mix(col, vec3(1.0), jdot);
+  }
+
+  // hairline field edges + anchor rings (XOR)
+  float lw = uDraw.x;
+  float lineA = clamp(lw * 0.5 + 0.5 - dE, 0.0, 1.0) * clamp(amount * 1.5, 0.0, 1.0);
+  float anc = 0.0, r = uDraw.y;
+  for (int i = 0; i < 4; i++) {
+    vec2 d = px - P[i];
+    float a = clamp(lw * 0.5 + 0.5 - abs(length(d) - r), 0.0, 1.0);
+    float tx = (abs(d.y) < lw * 0.5 + 0.25 && abs(d.x) > r + 3.0 && abs(d.x) < r + 9.0) ? 1.0 : 0.0;
+    float ty = (abs(d.x) < lw * 0.5 + 0.25 && abs(d.y) > r + 3.0 && abs(d.y) < r + 9.0) ? 1.0 : 0.0;
+    anc = max(anc, max(a, max(tx, ty)) * uVis[i]);
+  }
+  col = mix(col, 1.0 - col, max(lineA, anc));
+  fragColor = vec4(col, 1.0);
+}
+</script>
+
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const W = 1280, H = 720, ASPECT = W / H;
+const CFG = { intensity: 1, ditherscale: 3, smoothing: 0.08, linethickness: 1, anchorsize: 7,
+              sensitivity: 1, attack: 0.25, release: 0.8 };
+const msg = document.getElementById('msg');
+const video = document.getElementById('cam');
+
+// ---------- WebGL ----------
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl2', { antialias: false, preserveDrawingBuffer: false });
+if (!gl) { msg.textContent = 'WEBGL2 IS NOT AVAILABLE IN THIS BROWSER'; throw new Error('no webgl2'); }
+function sh(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, `#version 300 es
+in vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }`));
+gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, 'p');
+gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+const U = {};
+for (const n of ['uVid', 'uRes', 'uCrop', 'uPa', 'uPb', 'uRa', 'uRb', 'uFx', 'uVis', 'uDraw', 'uJ']) U[n] = gl.getUniformLocation(prog, n);
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.MIRRORED_REPEAT);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+gl.uniform1i(U.uVid, 0);
+gl.uniform2f(U.uRes, W, H);
+gl.viewport(0, 0, W, H);
+
+// ---------- annotations ----------
+const ac = document.getElementById('anno').getContext('2d');
+
+// ---------- gesture state ----------
+const KEYS = ['lt', 'li', 'ri', 'rt'];
+let store = { lt: [0.38, 0.42], li: [0.38, 0.58], ri: [0.62, 0.58], rt: [0.62, 0.42] };
+const sm = JSON.parse(JSON.stringify(store));
+const pres = { active: 0, nhands: 0, lon: 0, ron: 0 };
+let prevSm = null, vel = 0;
+const joints = [{ pts: Array.from({ length: 21 }, () => [0.5, 0.5]), vis: 0 },
+                { pts: Array.from({ length: 21 }, () => [0.5, 0.5]), vis: 0 }];
+let crop = [1, 1];
+
+function toUV(l) {  // MediaPipe landmark (video space, top-left) -> canvas UV (bottom-left), mirrored
+  const x = 1 - l.x, y = 1 - l.y;
+  return [(x - 0.5) / crop[0] + 0.5, (y - 0.5) / crop[1] + 0.5];
+}
+
+function update(result, dt) {
+  let hands = (result?.landmarks || []).map(lm => lm.map(toUV));
+  if (hands.length === 2) {  // ghost duplicate
+    const [a, b] = hands;
+    if (Math.hypot(a[0][0] - b[0][0], a[0][1] - b[0][1]) + Math.hypot(a[8][0] - b[8][0], a[8][1] - b[8][1]) < 0.08) hands = [a];
+  }
+  hands.sort((a, b) => a[0][0] - b[0][0]);
+  const n = hands.length;
+  let pts = null, active = 0, lon = 0, ron = 0;
+  const slots = [null, null];
+  if (n === 2) {
+    const [L, R] = hands;
+    pts = { lt: L[4], li: L[8], ri: R[8], rt: R[4] };
+    active = 1; lon = ron = 1; slots[0] = L; slots[1] = R;
+  } else if (n === 1) {
+    const hd = hands[0], left = hd[0][0] < 0.5;
+    pts = { ...store };
+    if (left) { pts.lt = hd[4]; pts.li = hd[8]; lon = 1; slots[0] = hd; }
+    else { pts.rt = hd[4]; pts.ri = hd[8]; ron = 1; slots[1] = hd; }
+  }
+  if (!pts) pts = store;
+  store = { ...pts };
+
+  const k = 1 - Math.exp(-dt / Math.max(1e-3, CFG.smoothing));
+  for (const key of KEYS) for (let i = 0; i < 2; i++) sm[key][i] += (pts[key][i] - sm[key][i]) * k;
+  const tgt = { active, nhands: n, lon, ron };
+  for (const key in pres) {
+    const up = tgt[key] > pres[key];
+    const kk = 1 - Math.exp(-dt / (up ? CFG.attack : CFG.release));
+    pres[key] += (tgt[key] - pres[key]) * kk;
+  }
+  for (let s = 0; s < 2; s++) {
+    const J = joints[s], t = slots[s];
+    if (t) {
+      if (J.vis < 0.05) J.pts = t.map(p => [p[0], p[1]]);
+      else J.pts = J.pts.map((p, i) => [p[0] + (t[i][0] - p[0]) * k, p[1] + (t[i][1] - p[1]) * k]);
+      J.vis = Math.min(1, J.vis + dt / 0.12);
+    } else J.vis = Math.max(0, J.vis - dt / CFG.release);
+  }
+
+  // geometry (script_geo port)
+  const raw = sm;
+  const cx = KEYS.reduce((s, q) => s + raw[q][0], 0) / 4, cy = KEYS.reduce((s, q) => s + raw[q][1], 0) / 4;
+  const order = [...KEYS].sort((a, b) => Math.atan2(raw[a][1] - cy, (raw[a][0] - cx) * ASPECT) - Math.atan2(raw[b][1] - cy, (raw[b][0] - cx) * ASPECT));
+  const poly = order.map(q => raw[q]);
+  let area = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = poly[i], b = poly[(i + 1) % 4];
+    area += a[0] * ASPECT * b[1] - b[0] * ASPECT * a[1];
+  }
+  area = Math.abs(area) * 0.5;
+  const lm = [(raw.lt[0] + raw.li[0]) / 2, (raw.lt[1] + raw.li[1]) / 2], rm = [(raw.rt[0] + raw.ri[0]) / 2, (raw.rt[1] + raw.ri[1]) / 2];
+  const angle = Math.atan2(rm[1] - lm[1], (rm[0] - lm[0]) * ASPECT);
+  const pinch = 0.5 * (Math.hypot((raw.lt[0] - raw.li[0]) * ASPECT, raw.lt[1] - raw.li[1]) + Math.hypot((raw.rt[0] - raw.ri[0]) * ASPECT, raw.rt[1] - raw.ri[1]));
+  if (prevSm) {
+    const inst = KEYS.reduce((s, q) => s + Math.hypot((raw[q][0] - prevSm[q][0]) * ASPECT, raw[q][1] - prevSm[q][1]), 0) / 4 / Math.max(dt, 1e-3);
+    vel += (inst - vel) * 0.2;
+  }
+  prevSm = JSON.parse(JSON.stringify(raw));
+  const vis = { lt: pres.lon, li: pres.lon, ri: pres.ron, rt: pres.ron };
+  return {
+    poly, order, vis, cx, cy, area, angle,
+    pinchn: Math.max(0, Math.min(1, (pinch - 0.02) / 0.22 * CFG.sensitivity)),
+    field: Math.max(0, Math.min(1, pres.active)), vel: Math.min(vel, 5),
+  };
+}
+
+function drawAnno(g) {
+  ac.clearRect(0, 0, W, H);
+  ac.fillStyle = '#fff';
+  ac.font = '10px "IBM Plex Mono", Menlo, monospace';
+  ac.textBaseline = 'bottom';
+  const lbl = { lt: 'L.THUMB', li: 'L.INDEX', ri: 'R.INDEX', rt: 'R.THUMB' };
+  for (const q of KEYS) {
+    const v = q[0] === 'l' ? pres.lon : pres.ron;
+    if (v < 0.02) continue;
+    ac.globalAlpha = v;
+    const [x, y] = sm[q];
+    ac.fillText(`${lbl[q]}  X${x.toFixed(3)} Y${y.toFixed(3)}`, x * W + CFG.anchorsize + 12, (1 - y) * H - 4);
+  }
+  ac.globalAlpha = 1;
+  const rot = (g.angle * 180 / Math.PI);
+  const rs = (rot >= 0 ? '+' : '-') + Math.abs(rot).toFixed(1).padStart(5, '0');
+  ac.fillText(`FIELD ${g.field.toFixed(2)}    AREA ${g.area.toFixed(3)}    ROT ${rs}°    PINCH ${g.pinchn.toFixed(2)}    VEL ${g.vel.toFixed(2)}    TRACKING ${lastN}/2`, 20, H - 16);
+}
+
+// ---------- main ----------
+let landmarker = null, lastN = 0, lastVideoTime = -1, lastResult = null;
+const t0 = performance.now();
+let prevT = t0;
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - prevT) / 1000); prevT = now;
+  if (video.readyState >= 2) {
+    if (landmarker && video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      lastResult = landmarker.detectForVideo(video, now);
+    }
+    lastN = lastResult?.landmarks?.length || 0;
+    const g = update(lastResult, dt);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+    gl.uniform2f(U.uCrop, crop[0], crop[1]);
+    const p = g.poly;
+    gl.uniform4f(U.uPa, p[0][0], p[0][1], p[1][0], p[1][1]);
+    gl.uniform4f(U.uPb, p[2][0], p[2][1], p[3][0], p[3][1]);
+    gl.uniform4f(U.uRa, sm.lt[0], sm.lt[1], sm.li[0], sm.li[1]);
+    gl.uniform4f(U.uRb, sm.ri[0], sm.ri[1], sm.rt[0], sm.rt[1]);
+    gl.uniform4f(U.uFx, g.field * CFG.intensity, CFG.ditherscale, g.pinchn, (now - t0) / 1000);
+    gl.uniform4f(U.uVis, ...g.order.map(q => Math.max(0, Math.min(1, g.vis[q]))));
+    gl.uniform2f(U.uDraw, CFG.linethickness, CFG.anchorsize);
+    const J = new Float32Array(42 * 3);
+    for (let s = 0; s < 2; s++) for (let i = 0; i < 21; i++) {
+      const o = (s * 21 + i) * 3;
+      J[o] = joints[s].pts[i][0]; J[o + 1] = joints[s].pts[i][1]; J[o + 2] = joints[s].vis;
+    }
+    gl.uniform3fv(U.uJ, J);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    drawAnno(g);
+  }
+  requestAnimationFrame(frame);
+}
+
+async function start() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    const va = video.videoWidth / video.videoHeight;
+    crop = va > ASPECT ? [ASPECT / va, 1] : [1, va / ASPECT];   // cover-fit into 16:9
+  } catch (e) {
+    msg.textContent = 'CAMERA ACCESS IS NEEDED — ALLOW IT AND RELOAD';
+    return;
+  }
+  msg.textContent = 'LOADING HAND TRACKING…';
+  requestAnimationFrame(frame);
+  try {
+    const fileset = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const opts = (delegate) => ({
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate },
+      runningMode: 'VIDEO', numHands: 2,
+      minHandDetectionConfidence: 0.3, minHandPresenceConfidence: 0.3, minTrackingConfidence: 0.5,
+    });
+    try { landmarker = await HandLandmarker.createFromOptions(fileset, opts('GPU')); }
+    catch { landmarker = await HandLandmarker.createFromOptions(fileset, opts('CPU')); }
+    msg.classList.add('off');
+  } catch (e) {
+    msg.textContent = 'HAND TRACKING FAILED TO LOAD';
+  }
+}
+start();
+</script>
+</body>
+</html>
